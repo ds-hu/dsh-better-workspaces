@@ -724,7 +724,7 @@ export async function diffStat(cwd, comparisonRef, options = {}) {
       const file = `${cwd}/${rel}`;
       const s = await stat(file);
       if (!s.isFile() || s.size > 1024 * 1024) continue;
-      const lines = await countNewlines(file);
+      const lines = await countNewlinesCached(file, s);
       if (lines === null) continue; // binary
       additions += lines;
       counted += 1;
@@ -733,6 +733,43 @@ export async function diffStat(cwd, comparisonRef, options = {}) {
     }
   }
   return { ok: true, additions, deletions, files };
+}
+
+// Untracked line counts, keyed by the complete stat identity of the file. A
+// badge recompute used to re-read every untracked file after every watcher tick
+// (an agent writing files made that the dominant I/O), although the answer only
+// changes when the file does. dev/ino catch replacement, size catches appends,
+// mtime and ctime catch rewrites — ctime cannot be set back by a writer, so a
+// same-size rewrite still misses. Bounded so a busy repository cannot grow it
+// without limit.
+const UNTRACKED_COUNT_CACHE_MAX = 2048;
+const untrackedCountCache = new Map();
+
+function untrackedCountKey(s) {
+  return `${s.dev}:${s.ino}:${s.size}:${s.mtimeMs}:${s.ctimeMs}`;
+}
+
+function countNewlinesCached(file, s) {
+  // Never trust a timestamp that may still be inside the filesystem's clock
+  // granularity: a same-size rewrite there could reuse the key. Reading a
+  // just-touched file again is the cheap side of that trade.
+  const stableSince = Date.now() - Math.max(s.mtimeMs || 0, s.ctimeMs || 0);
+  if (!(stableSince > 2000)) return countNewlines(file);
+  const key = untrackedCountKey(s);
+  const hit = untrackedCountCache.get(key);
+  if (hit !== undefined) {
+    // Refresh insertion order: the map is an LRU, not a FIFO.
+    untrackedCountCache.delete(key);
+    untrackedCountCache.set(key, hit);
+    return Promise.resolve(hit);
+  }
+  return countNewlines(file).then((lines) => {
+    untrackedCountCache.set(key, lines);
+    while (untrackedCountCache.size > UNTRACKED_COUNT_CACHE_MAX) {
+      untrackedCountCache.delete(untrackedCountCache.keys().next().value);
+    }
+    return lines;
+  });
 }
 
 /** Count text lines; resolve null when the head bytes look binary. */

@@ -1464,5 +1464,45 @@ assert.equal(dictionaries.dicts.en['hero.modeLocal'], 'Local');
 assert.equal(dictionaries.dicts.zh['hero.modeWorktree'], '新建 worktree');
 assert.equal(dictionaries.dicts.en['hero.modeWorktree'], 'New worktree');
 
+
+/* ---------------- one data plane per page (0.5.0) ----------------
+ *
+ * The four bundles are independent module factories, so without a page-global
+ * lease each one opened its own SSE stream and poll loop. The page has one feed:
+ * the second bundle joins the first bundle's store, a double release is a no-op,
+ * and the last release removes the registry entry so a later apply hydrates a
+ * fresh instance. A fake window keeps the assertion independent of the applied
+ * bundles above (they keep the real page feed leased).
+ * ------------------------------------------------------------------ */
+{
+  const realWindow = globalThis.window;
+  const fakeWindow = {
+    addEventListener() {},
+    removeEventListener() {},
+  };
+  globalThis.window = fakeWindow;
+  try {
+    const diffTest = bundles.diff.mod.__bwTest;
+    const statusTest = bundles.status.mod.__bwTest;
+    const first = diffTest.createGitFeed();
+    const second = statusTest.createGitFeed();
+    assert.equal(second.store, first.store, 'bundles on one page share one feed store');
+    assert.equal(statusTest.sharedFeedStore(), first.store, 'the shared store is the same object');
+    assert.equal(diffTest.sharedFeedRefCount(), 2, 'both leases are counted');
+    first.dispose();
+    first.dispose();
+    assert.equal(statusTest.sharedFeedRefCount(), 1, 'a double release decrements once');
+    second.dispose();
+    assert.equal(diffTest.sharedFeedRefCount(), 0, 'the last lease leaves no live feed');
+    assert.equal(fakeWindow[diffTest.SHARED_FEED_KEY], undefined, 'the page registry entry is deleted with the last lease');
+    const third = diffTest.createGitFeed();
+    assert.notEqual(third.store, first.store, 'a later apply hydrates a fresh instance');
+    third.dispose();
+    assert.equal(fakeWindow[statusTest.SHARED_FEED_KEY], undefined, 'the fresh instance is released too');
+  } finally {
+    globalThis.window = realWindow;
+  }
+}
+
 console.log('CLIENT SMOKE: ALL PASS');
 process.exit(0);
