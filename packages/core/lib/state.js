@@ -7,7 +7,7 @@
  *     (darwin, win32) the whole working tree and refs stay watched as before;
  *     elsewhere a fixed shallow set — repository root, the checkout's own
  *     git dir, the common git dir and refs/heads — keeps registrations
- *     constant per target (ADR 0020). What the shallow set cannot see below
+ *     constant per target (ADR 0021). What the shallow set cannot see below
  *     the root is netted by the minute sweep and by the recompute after
  *     every fetch; watcher failure degrades to polling backing off
  *     5 → 15 → 30 s (paseo's fallback);
@@ -55,6 +55,11 @@ const TARGET_TTL_MS = 180000;
 const FETCH_INTERVAL_MS = 180000;
 const INITIAL_FETCH_DELAY_MS = 10000;
 const MAX_FETCHES_PER_TICK = 2;
+// A hard in-flight bound, unlike the per-tick start budget: at boot every
+// repository is due within a few ticks, and a slow remote could otherwise park
+// one fetch per repository on the lane. Two keeps the lane available for reads
+// while the fetch queue drains.
+const MAX_CONCURRENT_FETCHES = 2;
 const FETCH_TIMEOUT_MS = 30000;
 const TICK_MS = 5000;
 const PR_PENDING_MS = 20000;
@@ -593,7 +598,7 @@ export function createGitStateHub({
         return await withGitAbortSignal(lifecycle.signal, () => withPinnedGitEnvironment(pinned, async () => {
       const [probe, metadata, defaultBranch] = await Promise.all([
         statusProbe(cwd),
-        readMetadata(cwd).catch(() => null),
+        readMetadata(cwd, { gitDir: target.gitDir }).catch(() => null),
         repositoryFact(target.mainRoot, 'defaultBranch', REPO_FACT_TTL_MS, () => resolveDefaultBranch(cwd)),
       ]);
       // One process when the merged probe answers. When it does not (locked
@@ -665,6 +670,7 @@ export function createGitStateHub({
               isLinkedWorktree: target.isLinkedWorktree,
               mainRepoRoot: target.mainRoot,
             },
+            metadata,
           })).ok
         : false;
       if (!isLive(target, token)) return target.snapshot;
@@ -849,6 +855,8 @@ export function createGitStateHub({
     repo.nextFetchAt = Date.now() + delayMs;
   }
 
+  let concurrentFetches = 0;
+
   async function runDueFetches() {
     const now = Date.now();
     // A fetch is network-bound: it holds its lane slot for as long as the remote
@@ -857,13 +865,14 @@ export function createGitStateHub({
     // start at most a couple per tick and the rest stay due for the next one.
     let started = 0;
     for (const [mainRoot, repo] of [...repos.entries()]) {
-      if (started >= MAX_FETCHES_PER_TICK) break;
+      if (started >= MAX_FETCHES_PER_TICK || concurrentFetches >= MAX_CONCURRENT_FETCHES) break;
       if (repo.fetching || now < repo.nextFetchAt || repo.cwds.size === 0) continue;
       started += 1;
       const token = epoch;
       repo.nextFetchAt = now + FETCH_INTERVAL_MS;
       if (disposed || token !== epoch) continue;
       repo.fetching = true;
+      concurrentFetches += 1;
       const fetchTask = mutations.run(`git:${mainRoot}`, async () => {
         if (disposed || token !== epoch || repos.get(mainRoot) !== repo) return null;
         let authorizedCapability = null;
@@ -966,6 +975,7 @@ export function createGitStateHub({
         })
         .catch(() => {})
         .finally(() => {
+          concurrentFetches -= 1;
           if (repos.get(mainRoot) === repo) repo.fetching = false;
         });
       track(fetchTask);
@@ -989,13 +999,15 @@ export function createGitStateHub({
       due.push(target);
     }
     if (due.length === 0) return;
-    const authorizedDue = [];
-    for (const target of due) {
-      if (typeof authorizeTarget !== 'function') {
-        authorizedDue.push(target);
-        continue;
-      }
-      if (await reauthorize(target, token)) authorizedDue.push(target);
+    // The due set is small and every check is independent filesystem work; a
+    // sequential loop made one slow managed-worktree proof delay the whole PR
+    // batch even though the answer for each target is its own.
+    let authorizedDue;
+    if (typeof authorizeTarget !== 'function') {
+      authorizedDue = due;
+    } else {
+      const checked = await Promise.all(due.map((target) => reauthorize(target, token)));
+      authorizedDue = due.filter((_, index) => checked[index]);
     }
     if (authorizedDue.length === 0) return;
     const pollingTargets = authorizedDue.slice(0, 20);
@@ -1014,8 +1026,12 @@ export function createGitStateHub({
       results = await prStatusBatch(batch, { signal: lifecycle.signal });
     } catch {
       if (disposed || token !== epoch) return;
-      for (const t of pollingTargets) {
-        if (!(await reauthorize(t, token))) continue;
+      const stillAuthorized = typeof authorizeTarget === 'function'
+        ? await Promise.all(pollingTargets.map((t) => reauthorize(t, token)))
+        : pollingTargets.map(() => true);
+      for (let index = 0; index < pollingTargets.length; index += 1) {
+        const t = pollingTargets[index];
+        if (!stillAuthorized[index]) continue;
         if (selectors.get(t.cwd) !== prSelectorKey(t.snapshot)) continue;
         t.prBackoffMs = Math.min(Math.max(t.prBackoffMs * 2, PR_PENDING_MS), PR_BACKOFF_CAP_MS);
         t.nextPrAt = Date.now() + t.prBackoffMs;
@@ -1023,9 +1039,13 @@ export function createGitStateHub({
       return;
     }
     if (disposed || token !== epoch) return;
-    for (const t of pollingTargets) {
+    const stillAuthorized = typeof authorizeTarget === 'function'
+      ? await Promise.all(pollingTargets.map((t) => reauthorize(t, token)))
+      : pollingTargets.map(() => true);
+    for (let index = 0; index < pollingTargets.length; index += 1) {
+      const t = pollingTargets[index];
+      if (!stillAuthorized[index]) continue;
       if (t.disposed || targets.get(t.cwd) !== t) continue;
-      if (!(await reauthorize(t, token))) continue;
       if (selectors.get(t.cwd) !== prSelectorKey(t.snapshot)) continue;
       const value = results.get(t.cwd);
       if (!value || !t.snapshot) {
@@ -1076,7 +1096,7 @@ export function createGitStateHub({
   // directories only, and a watch that silently stops delivering is not
   // observable either — so a small round-robin sweep re-computes a few
   // targets per minute regardless. It is capped on purpose: the point is
-  // coverage, not a full refresh wave (ADR 0020).
+  // coverage, not a full refresh wave (ADR 0021).
   let sweepCursor = 0;
   function sweepStaleTargets() {
     const all = [...targets.values()];

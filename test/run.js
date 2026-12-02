@@ -28,7 +28,7 @@ mkdirSync(process.env.DSH_HOME, { recursive: true });
 const { detectRepo, resolveDefaultBranch, listBranches, diffStat, porcelainStatus, aheadBehind, runGit, withPinnedGitEnvironment, withBackgroundGitLane, currentGitLane, statusProbe, currentBranchInfo, headState, listCommits, unpushedShas } = await import('../packages/core/lib/git.js');
 const { createLane } = await import('../packages/core/lib/lane.js');
 const { detectRepoCached, resetDiscoveryCache, setDiscoveryClock } = await import('../packages/core/lib/discovery.js');
-const { createWorktree, listManagedWorktrees, readMetadata, patchMetadata, archiveWorktree, prepareWorkspaceDeletion, pendingWorkspaceDeletions, completeWorkspaceDeletion, recoverPendingTransactions, repoWorktreesRoot, worktreesRoot, validateManagedWorktree, findWorktreeCreation, validateManagedCheckout, worktreeRowHasPath, deriveWorktreeLeaf, claimWorktreeCreationSource, releaseWorktreeCreationSource, commitWorktreeCreationReceipt, configureWorktreesBaseDir, defaultWorktreesRoot, managedWorktreesUnder, normalizeWorktreesDir, projectHash } = await import('../packages/core/lib/worktree.js');
+const { createWorktree, listManagedWorktrees, readMetadata, metadataPathFor, patchMetadata, archiveWorktree, prepareWorkspaceDeletion, pendingWorkspaceDeletions, completeWorkspaceDeletion, recoverPendingTransactions, repoWorktreesRoot, worktreesRoot, validateManagedWorktree, findWorktreeCreation, validateManagedCheckout, worktreeRowHasPath, deriveWorktreeLeaf, claimWorktreeCreationSource, releaseWorktreeCreationSource, commitWorktreeCreationReceipt, configureWorktreesBaseDir, defaultWorktreesRoot, managedWorktreesUnder, normalizeWorktreesDir, projectHash } = await import('../packages/core/lib/worktree.js');
 const { computeDiff, commitDiff } = await import('../packages/core/lib/diff.js');
 const { commitAction, pullAction, pushAction, discardAction, updateFromBaseAction, createPrAction, buildActionLadder } = await import('../packages/core/lib/actions.js');
 const { createGitStateHub } = await import('../packages/core/lib/state.js');
@@ -511,7 +511,7 @@ await test('hub invalidateFamily recomputes one repository family and leaves the
   }
 });
 
-/* ---------------- hub watchers: registration policy (ADR 0020) -------------
+/* ---------------- hub watchers: registration policy (ADR 0021) -------------
  * The suite never depends on a real fs.watch: the watcher factory is
  * injected, events are delivered by hand, and the policy — native recursive
  * watches (darwin/win32) or the fixed shallow set — is pinned per case so
@@ -647,7 +647,7 @@ await test('hub watchers: an edit below the root surfaces through the bounded sw
     assert.equal(clean.dirty, false);
     // An edit inside a subdirectory and a new untracked file next to it: the
     // shallow set watches the root level and the Git directories only, and no
-    // registration fires here — the sweep is the net for this class (ADR 0020).
+    // registration fires here — the sweep is the net for this class (ADR 0021).
     writeFileSync(join(deepRepo, 'src', 'tracked.txt'), 'v2\n');
     writeFileSync(join(deepRepo, 'src', 'untracked-deep.txt'), 'new\n');
     assert.equal(hub.sweepNow(), 1, 'the sweep covered the only target');
@@ -1167,6 +1167,21 @@ await test('createWorktree branch-off', async () => {
   // the leaf carries the repo name so it is identifiable on its own (ADR 0014)
   assert.equal(meta.slug, deriveWorktreeLeaf(repo, 'feature-x'));
   assert.equal('autoName' in meta, false, 'no rename machinery is recorded any more');
+});
+
+await test('metadata path uses an already-detected git dir instead of spawning git', async () => {
+  // The hub authorizes one checkout several times per compute; each historical
+  // metadata read paid a `git rev-parse --git-dir` spawn. With a detected git
+  // dir the path is pure string arithmetic, and a missing record stays null.
+  const absent = join(scratch, 'not-a-repository');
+  const fakeGitDir = join(scratch, 'detected-git-dir');
+  assert.equal(
+    await metadataPathFor(absent, { gitDir: fakeGitDir }),
+    join(fakeGitDir, 'dsh-worktree', 'worktree.json'),
+    'the caller-provided git dir is used verbatim',
+  );
+  assert.equal(await readMetadata(absent, { gitDir: fakeGitDir }), null, 'a missing record is null, not a throw');
+  assert.equal(await metadataPathFor(absent), null, 'without a git dir the live discovery still fails closed');
 });
 
 await test('startup recovery removes abandoned temporary PR refs', async () => {

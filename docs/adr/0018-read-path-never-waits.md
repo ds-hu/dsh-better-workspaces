@@ -84,4 +84,4 @@
 
 ## 修订 4：浅层监视平台上，轮转扫描的兜底范围扩大到「根以下」
 
-ADR 0020 把监视集合改为按平台取形：darwin/win32 保留原有的递归工作树与 refs 监视；其余平台改用固定的浅层集合（repoRoot、gitDir、common git dir、refs/heads）。在浅层集合下，**根以下的事件**——外部编辑器改深层文件、子目录里的未跟踪文件——从「watcher 本应看到」变成「watcher 设计上就看不到」，这一类由本 ADR 的分钟级轮转扫描与每次 fetch 完成后的重算兜底。读取路径的不等待语义、扫描的条数上限（每分钟 4 个 target）与「coverage, not a full refresh wave」的定位都不变；变化的是它兜底的集合在浅层平台上变大了。
+ADR 0021 把监视集合改为按平台取形：darwin/win32 保留原有的递归工作树与 refs 监视；其余平台改用固定的浅层集合（repoRoot、gitDir、common git dir、refs/heads）。在浅层集合下，**根以下的事件**——外部编辑器改深层文件、子目录里的未跟踪文件——从「watcher 本应看到」变成「watcher 设计上就看不到」，这一类由本 ADR 的分钟级轮转扫描与每次 fetch 完成后的重算兜底。读取路径的不等待语义、扫描的条数上限（每分钟 4 个 target）与「coverage, not a full refresh wave」的定位都不变；变化的是它兜底的集合在浅层平台上变大了。

@@ -6,6 +6,7 @@
  * every bundle's object (a duplicate later in the merge is the same pure copy).
  */
 import {
+  createGitFeed,
   createPollScheduler,
   createDenyList,
   learnGitAlias,
@@ -24,6 +25,9 @@ import {
   snapshotCacheSignature,
   DEFERRED_RECOVERY_BUSY_MS,
   DEFERRED_RECOVERY_IDLE_MS,
+  SHARED_FEED_KEY,
+  sharedFeedRefCount,
+  sharedFeedStore,
 } from './feed.js';
 import { createRequestOwner } from './api.js';
 import { failureMessage, mnemonicSlug, basenameOf } from './util.js';
@@ -51,6 +55,7 @@ import { createPrefs } from './prefs.js';
 export function coreTestExports() {
   return {
     setTestRuntime,
+    createGitFeed,
     createPollScheduler,
     createDenyList,
     learnGitAlias,
@@ -85,6 +90,9 @@ export function coreTestExports() {
     deferredRecoveryDelay,
     DEFERRED_RECOVERY_BUSY_MS,
     DEFERRED_RECOVERY_IDLE_MS,
+    SHARED_FEED_KEY,
+    sharedFeedRefCount,
+    sharedFeedStore,
     nearestLayoutAncestor,
     installDebugHook,
     projectSessionSnapshot,

@@ -1,4 +1,4 @@
-# ADR 0020 — Repository watcher registration
+# ADR 0021 — Repository watcher registration
 
 ## Context
 

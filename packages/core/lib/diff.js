@@ -58,7 +58,7 @@ export async function resolveDiffRefs(cwd, opts = {}) {
   if (mode === 'task') {
     // paseo worktree-diff semantics: everything this worktree accumulated since
     // its base — committed AND uncommitted — i.e. the session's history
-    const metadata = await readMetadata(cwd).catch(() => null);
+    const metadata = await readMetadata(cwd, { gitDir: opts.gitDir }).catch(() => null);
     const base = metadata?.baseRef || null;
     if (!base || !FULL_OID.test(base)) throw new Error('task-base-missing');
     const verify = await runGit(['rev-parse', '--verify', '--quiet', `${base}^{commit}`], { cwd });
@@ -68,7 +68,7 @@ export async function resolveDiffRefs(cwd, opts = {}) {
     const displayBase = validBaseSelector(metadata?.baseRefName || '') ? metadata.baseRefName : base.slice(0, 8);
     return { baseRef: mergeBase, includeUntracked: true, label: `task:${displayBase}` };
   }
-  const metadata = await readMetadata(cwd).catch(() => null);
+  const metadata = await readMetadata(cwd, { gitDir: opts.gitDir }).catch(() => null);
   const storedBase = metadata?.baseRefName || null;
   if (storedBase && !validBaseSelector(storedBase)) throw new Error('invalid stored base revision');
   const fallbackBase = await resolveDefaultBranch(cwd);

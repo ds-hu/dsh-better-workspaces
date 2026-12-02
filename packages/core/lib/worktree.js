@@ -14,7 +14,7 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { link, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import {
   detectRepo,
@@ -27,6 +27,7 @@ import {
   safeRealpath,
   withoutPinnedGitEnvironment,
 } from './git.js';
+import { detectRepoCached } from './discovery.js';
 import { fileCreateFlags, fileOpenFlags, isDirfdPinSupported, normalizeGitPath, procFdPath, samePath, syncDirectory } from './stable.js';
 import { forgeRepositoryKey, parseGithubRemote } from './forge.js';
 
@@ -444,6 +445,20 @@ const STRANDED_PROBE_LIMIT = 200;
  * @param baseDir - a base directory (not necessarily the current one).
  * @returns `[{path, mainRepoRoot, branch}]`, at most the probe limit.
  */
+/** The Git dir a linked-worktree `.git` file names, without spawning git. */
+async function gitDirFromCheckoutFile(checkoutPath) {
+  try {
+    const content = await readFile(join(checkoutPath, '.git'), 'utf8');
+    const match = /^gitdir:\s*(.+)$/m.exec(content);
+    if (!match) return null;
+    const target = match[1].trim();
+    if (target === '') return null;
+    return isAbsolute(target) ? target : resolve(checkoutPath, target);
+  } catch {
+    return null;
+  }
+}
+
 export async function managedWorktreesUnder(baseDir) {
   const found = [];
   if (typeof baseDir !== 'string' || baseDir === '') return found;
@@ -474,7 +489,12 @@ export async function managedWorktreesUnder(baseDir) {
       const path = join(groupRoot, leaf);
       let metadata;
       try {
-        metadata = await readMetadata(path);
+        // This scan runs at boot over every managed checkout in the default
+        // namespace. Reading the `.git` file and passing its Git dir to
+        // readMetadata avoids one `rev-parse --git-dir` spawn per entry; a
+        // malformed or non-linked entry simply has no metadata.
+        const gitDir = await gitDirFromCheckoutFile(path);
+        metadata = gitDir ? await readMetadata(path, { gitDir }) : null;
       } catch {
         metadata = null;
       }
@@ -1006,8 +1026,23 @@ export function deriveWorktreeLeaf(mainRoot, branch) {
   return `${cut(slugify(basename(mainRoot)), 24)}-${cut(slugify(branch), 40)}`;
 }
 
-/** `<worktree-gitdir>/dsh-worktree/worktree.json` path for a worktree cwd. */
-export async function metadataPathFor(worktreeCwd) {
+/**
+ * `<worktree-gitdir>/dsh-worktree/worktree.json` path for a worktree cwd.
+ *
+ * Callers that already ran repository discovery hold the canonical Git
+ * directory; passing it (`{ gitDir }`) skips the `git rev-parse --git-dir`
+ * spawn. Discovery is not free and the hubs authorize the same checkout several
+ * times per compute, so this is one spawn saved on every read path — while the
+ * default stays live for callers that only have a cwd.
+ *
+ * @param worktreeCwd - checkout root.
+ * @param [options] - `{ gitDir }` with an already-detected absolute Git dir.
+ * @returns the metadata path, or null when the Git dir cannot be resolved.
+ */
+export async function metadataPathFor(worktreeCwd, options = {}) {
+  if (typeof options.gitDir === 'string' && options.gitDir !== '') {
+    return join(options.gitDir, METADATA_DIR, METADATA_FILE);
+  }
   const r = await runGit(['rev-parse', '--path-format=absolute', '--git-dir'], { cwd: worktreeCwd });
   if (!r.ok) return null;
   return join(r.stdout.trim(), METADATA_DIR, METADATA_FILE);
@@ -1026,8 +1061,15 @@ async function readCapped(handle, maxBytes) {
   return null;
 }
 
-export async function readMetadata(worktreeCwd) {
-  const file = await metadataPathFor(worktreeCwd);
+/**
+ * Read one worktree's metadata record.
+ *
+ * @param worktreeCwd - checkout root.
+ * @param [options] - forwarded to {@link metadataPathFor} (`{ gitDir }`).
+ * @returns the parsed record, or null when absent/unreadable.
+ */
+export async function readMetadata(worktreeCwd, options = {}) {
+  const file = await metadataPathFor(worktreeCwd, options);
   if (!file) return null;
   let handle;
   try {
@@ -1062,7 +1104,7 @@ export function worktreeRowHasPath(row, path) {
 
 /** Strong ownership proof shared by API authorization, listing, state and cleanup. */
 export async function validateManagedWorktree(path, options = {}) {
-  const { expectedMainRoot, allowBranchMismatch = false, detected: preset = null } = options;
+  const { expectedMainRoot, allowBranchMismatch = false, detected: preset = null, metadata: presetMetadata = null } = options;
   let cwd;
   try {
     cwd = await realpath(path);
@@ -1085,7 +1127,9 @@ export async function validateManagedWorktree(path, options = {}) {
   }
   if (repoRoot !== cwd) return { ok: false, reason: 'not-worktree-root' };
 
-  const metadata = await readMetadata(cwd).catch(() => null);
+  // The hub already read this record while computing the same snapshot; the
+  // identity proof below stays live either way (the record is only provenance).
+  const metadata = presetMetadata ?? await readMetadata(cwd, { gitDir: detected.gitDir }).catch(() => null);
   if (!metadata || metadata.version !== METADATA_VERSION) return { ok: false, reason: 'metadata-invalid' };
   if (!isValidBranchName(metadata.branch) || !['branch-off', 'checkout', 'pr-checkout'].includes(metadata.intent)) {
     return { ok: false, reason: 'metadata-invalid' };
@@ -1900,7 +1944,13 @@ export async function listManagedWorktrees(repoRoot, currentCwd, options = {}) {
   const items = [];
   for (const entry of raw) {
     const real = await safeRealpath(entry.path);
-    const managed = await validateManagedCheckout(entry.path, { expectedMainRoot: mainRoot });
+    // One discovery serves both the worktree proof and the metadata read; the
+    // proof itself (worktree row + realpaths) stays live inside validation.
+    const detected = await detectRepoCached(entry.path).catch(() => null);
+    const managed = await validateManagedCheckout(entry.path, {
+      expectedMainRoot: mainRoot,
+      ...(detected ? { detected } : {}),
+    });
     const metadata = managed.ok ? managed.metadata : null;
     let createdAt = null;
     try {
