@@ -157,7 +157,13 @@ driven entirely by the diff page's action ladder, so those routes belong to the
 diff row even though the domain object is a worktree.
 
 `createApi(hub, { groups })` keeps its 0.3.x behaviour for the host tests when
-`groups` is omitted (all groups on).
+`groups` is omitted (all groups on). The implementation is split by change
+reason (ADR 0020): `packages/core/lib/api.js` is the transport shell and
+compatibility entry; `api/http.js` owns the wire contract, `api/context.js` the
+authorization/mutation guarantees, `api/file-anchor.js` the verified filesystem
+anchors, and `api/routes/<row>.js` one route table per owning row, keyed by
+`METHOD /path`. Dispatch is a map lookup, and a duplicate key fails at mount
+rather than silently shadowing a route.
 
 ## 6. Graceful degradation (documented, not accidental)
 

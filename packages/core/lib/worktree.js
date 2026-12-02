@@ -14,7 +14,7 @@
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { link, lstat, mkdir, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { link, lstat, mkdir, open, readdir, readFile, realpath, rename, rm, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import {
   detectRepo,
@@ -445,6 +445,20 @@ const STRANDED_PROBE_LIMIT = 200;
  * @param baseDir - a base directory (not necessarily the current one).
  * @returns `[{path, mainRepoRoot, branch}]`, at most the probe limit.
  */
+/** The Git dir a linked-worktree `.git` file names, without spawning git. */
+async function gitDirFromCheckoutFile(checkoutPath) {
+  try {
+    const content = await readFile(join(checkoutPath, '.git'), 'utf8');
+    const match = /^gitdir:\s*(.+)$/m.exec(content);
+    if (!match) return null;
+    const target = match[1].trim();
+    if (target === '') return null;
+    return isAbsolute(target) ? target : resolve(checkoutPath, target);
+  } catch {
+    return null;
+  }
+}
+
 export async function managedWorktreesUnder(baseDir) {
   const found = [];
   if (typeof baseDir !== 'string' || baseDir === '') return found;
@@ -475,7 +489,12 @@ export async function managedWorktreesUnder(baseDir) {
       const path = join(groupRoot, leaf);
       let metadata;
       try {
-        metadata = await readMetadata(path);
+        // This scan runs at boot over every managed checkout in the default
+        // namespace. Reading the `.git` file and passing its Git dir to
+        // readMetadata avoids one `rev-parse --git-dir` spawn per entry; a
+        // malformed or non-linked entry simply has no metadata.
+        const gitDir = await gitDirFromCheckoutFile(path);
+        metadata = gitDir ? await readMetadata(path, { gitDir }) : null;
       } catch {
         metadata = null;
       }
