@@ -334,29 +334,43 @@ export function snapshotCacheSignature(state) {
 export const SHARED_FEED_KEY = '__dshBwSharedGitFeedV1';
 const SHARED_FEED_VERSION = 1;
 
-function sharedFeedRegistry() {
+function existingSharedFeedRegistry() {
   if (typeof window === 'undefined' || window === null) return null;
   try {
-    let registry = window[SHARED_FEED_KEY];
-    if (!registry || typeof registry !== 'object' || registry.version !== SHARED_FEED_VERSION) {
-      registry = { version: SHARED_FEED_VERSION, feed: null, refs: 0 };
-      window[SHARED_FEED_KEY] = registry;
-    }
+    const registry = window[SHARED_FEED_KEY];
+    return registry && typeof registry === 'object' && registry.version === SHARED_FEED_VERSION
+      ? registry
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function sharedFeedRegistry() {
+  const existing = existingSharedFeedRegistry();
+  if (existing) return existing;
+  try {
+    const registry = { version: SHARED_FEED_VERSION, feed: null, refs: 0 };
+    window[SHARED_FEED_KEY] = registry;
     return registry;
   } catch {
     return null;
   }
 }
 
-/** Live leases on the shared page feed (0 when the page has no bundle). */
+/**
+ * Live leases on the shared page feed (0 when the page has no bundle).
+ * Diagnostics never create the page-global entry: asking how many bundles share
+ * the page must not itself become one of them.
+ */
 export function sharedFeedRefCount() {
-  const registry = sharedFeedRegistry();
+  const registry = existingSharedFeedRegistry();
   return registry ? registry.refs : 0;
 }
 
 /** The shared store, or null before the first bundle applies (diagnostics/tests). */
 export function sharedFeedStore() {
-  const registry = sharedFeedRegistry();
+  const registry = existingSharedFeedRegistry();
   return registry && registry.feed ? registry.feed.store : null;
 }
 
