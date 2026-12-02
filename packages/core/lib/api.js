@@ -837,7 +837,7 @@ export function createApi(hub, options = {}) {
           const [defaultBranch, branchInfo, metadata] = await Promise.all([
             resolveDefaultBranch(stableCwd),
             currentBranchInfo(stableCwd),
-            readMetadata(stableCwd).catch(() => null),
+            readMetadata(stableCwd, { gitDir: auth.gitDir }).catch(() => null),
           ]);
           return {
             ok: true,
@@ -1493,12 +1493,12 @@ export function createApi(hub, options = {}) {
         try {
           result = await withStableRoot(auth, async (stableCwd) => {
             if (mode === 'task') {
-              const meta = await readMetadata(stableCwd).catch(() => null);
+              const meta = await readMetadata(stableCwd, { gitDir: auth.gitDir }).catch(() => null);
               if (!meta || !meta.baseRef) throw new Error('task-base-missing');
             }
             return commit
               ? commitDiff(stableCwd, commit, { ignoreWhitespace, path })
-              : computeDiff(stableCwd, { mode, baseRef: query.get('base') || undefined, ignoreWhitespace, path });
+              : computeDiff(stableCwd, { mode, baseRef: query.get('base') || undefined, ignoreWhitespace, path, gitDir: auth.gitDir });
           }, { pinGit: true });
         } catch (error) {
           if (error?.message === 'task-base-missing') return sendJson(res, 409, { ok: false, error: 'task-base-missing' });

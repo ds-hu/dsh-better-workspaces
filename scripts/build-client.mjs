@@ -74,7 +74,11 @@ export async function buildTarget(target) {
     target: ['chrome100'],
     external: [...EXTERNALS],
     write: false,
-    minify: process.env.NODE_ENV === 'production',
+    // Unminified on purpose: the offline suites assert source shapes on the
+    // exact bytes this build produces, so a production-only minify flag would
+    // publish an artifact nobody exercised. Size work belongs to a build that
+    // also teaches those guards to read its output.
+    minify: false,
     legalComments: 'none',
     logLevel: 'warning',
   });
@@ -98,9 +102,8 @@ export async function buildAll(argv) {
     const known = TARGETS.map((target) => target.feature).join(', ');
     throw new Error(`unknown build target; expected one of: ${known}`);
   }
-  const outputs = [];
-  for (const target of targets) outputs.push(await buildTarget(target));
-  return outputs;
+  // Independent esbuild processes; a sequential loop only lengthens the gate.
+  return await Promise.all(targets.map((target) => buildTarget(target)));
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

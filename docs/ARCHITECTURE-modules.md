@@ -192,8 +192,16 @@ packages/<feature>/lib/client.js built artifact, git-ignored, produced by CI
 * Every feature client bundle is self-contained: `@ds-hu/dsh-bw-core/client/*`
   sources are bundled into it by esbuild, so no runtime import crosses a
   package boundary.
-* Shared browser state is duplicated per bundle on purpose. The only shared
-  runtime fact is the host's data plane, which is idempotent and cached.
+* Browser **source** is duplicated per bundle, but browser **state** is not:
+  `createGitFeed()` leases one page-global snapshot feed through
+  `window.__dshBwSharedGitFeedV1` (ref-counted by `packages/core/client/feed.js`;
+  the last lease closes it). Four bundles therefore open one SSE stream, run one
+  poll loop, share one learned-alias/deny table and write the localStorage
+  snapshot cache once — four independent feeds used four of the browser's six
+  HTTP/1.1 sockets and re-sent the same selectors on every poll. A surface only
+  sees the `{ store, track, untrack, refresh, dispose }` lease, so it works the
+  same whether one row or four are mounted. `{ shared: false }` (offline suites,
+  no `window`) returns an isolated instance.
 * Each bundle registers its own locale namespace
   (`bw-diff`, `bw-worktree`, `bw-status`, `bw-forge`) and its own CSS tag
   (`data-plugin-css="<package name>/client.css"`).
@@ -212,8 +220,9 @@ packages/<feature>/lib/client.js built artifact, git-ignored, produced by CI
 
 ## 8. Build
 
-`scripts/build-client.mjs` (esbuild, run in CI only) bundles each
-`packages/<feature>/client/index.js` into `packages/<feature>/lib/client.js`
+`scripts/build-client.mjs` (esbuild, run in CI only) bundles the four
+`packages/<feature>/client/index.js` entries in parallel into
+`packages/<feature>/lib/client.js`
 wrapped in `window.__ModuleLoader__.load({ id: <package name>, factory })`.
 Externals: `react`, `react-dom/client`,
 `@deepseek-ai/dsh-client-ui-primitives`. Built artifacts are git-ignored and are
@@ -231,7 +240,9 @@ always produced by CI before tests and before publish.
 * Browser suites load all four built bundles through one fake
   `window.__ModuleLoader__`, merge their `__bwTest` exports into one object
   (0.3.x assertions keep working) and offer `applyAll(ctx)` for full-surface
-  tests.
+  tests. One smoke case leases the shared feed from two different bundles and
+  proves the store is identical, a double release is idempotent, and the last
+  release removes the page registry entry.
 * `test/package.mjs` validates every published manifest (row names, patch rows,
   locale meta, icons, no dev files).
 * `test/mount-check.mjs` imports every host entry and runs `apply` against a

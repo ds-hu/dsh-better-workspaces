@@ -4,9 +4,18 @@
  * copy it belongs to, and the localStorage snapshot cache that lets the first
  * paint show the previous visit's answer.
  *
- * Every bundle creates its own feed instance (the four rows are independent
- * browser modules); they share state through localStorage, not through a
- * runtime service.
+ * The four feature bundles are independent browser modules, but the page has
+ * exactly **one** data plane: `createGitFeed()` leases a page-global feed
+ * instance through `window[SHARED_FEED_KEY]` and releases it when the last
+ * bundle unmounts. Four SSE connections were four of the browser's six
+ * HTTP/1.1 sockets, and four poll loops re-sent the same selectors every 15 s;
+ * sharing the instance keeps one connection, one timer, one store and one
+ * localStorage writer regardless of how many rows are enabled. The lease API is
+ * the same `{ store, track, untrack, refresh, dispose }` shape each bundle
+ * already used, so a surface never cares whether it is alone on the page.
+ *
+ * `{ shared: false }` is the offline-suite seam: it returns an unshared
+ * instance, which is also what a context without a `window` gets.
  */
 import { createStore, useStore } from './store.js';
 import { API_BASE, apiGet, apiPost } from './api.js';
@@ -315,8 +324,90 @@ export function snapshotCacheSignature(state) {
   return snapshots.join('|') + '#' + learned.join('|');
 }
 
+/**
+ * The page-global feed registry. Versioned because the four bundles are built
+ * separately: a browser must never hand a 0.5.x facade to a 0.4.x copy that
+ * expects a different shape (all packages are published together, so a version
+ * mismatch means a partially reloaded page, and a fresh instance is the safe
+ * answer).
+ */
+export const SHARED_FEED_KEY = '__dshBwSharedGitFeedV1';
+const SHARED_FEED_VERSION = 1;
+
+function sharedFeedRegistry() {
+  if (typeof window === 'undefined' || window === null) return null;
+  try {
+    let registry = window[SHARED_FEED_KEY];
+    if (!registry || typeof registry !== 'object' || registry.version !== SHARED_FEED_VERSION) {
+      registry = { version: SHARED_FEED_VERSION, feed: null, refs: 0 };
+      window[SHARED_FEED_KEY] = registry;
+    }
+    return registry;
+  } catch {
+    return null;
+  }
+}
+
+/** Live leases on the shared page feed (0 when the page has no bundle). */
+export function sharedFeedRefCount() {
+  const registry = sharedFeedRegistry();
+  return registry ? registry.refs : 0;
+}
+
+/** The shared store, or null before the first bundle applies (diagnostics/tests). */
+export function sharedFeedStore() {
+  const registry = sharedFeedRegistry();
+  return registry && registry.feed ? registry.feed.store : null;
+}
+
+/**
+ * Lease the page's one git feed.
+ *
+ * The first caller creates the instance (hydrating the persistent cache); later
+ * callers join it. Every returned lease is independent: releasing it twice is a
+ * no-op, and the last release disposes the instance and removes the registry
+ * entry, so a later re-apply starts from the current localStorage payload.
+ *
+ * @param {{shared?: boolean}} [options] - `shared: false` for an isolated instance.
+ * @returns {{store: object, track: Function, untrack: Function, refresh: Function, dispose: Function}}
+ */
+export function createGitFeed(options = {}) {
+  if (options && options.shared === false) return createGitFeedInstance();
+  const registry = sharedFeedRegistry();
+  if (!registry) return createGitFeedInstance();
+  if (!registry.feed || registry.feed.disposed) {
+    registry.feed = createGitFeedInstance();
+    registry.refs = 0;
+  }
+  const feed = registry.feed;
+  registry.refs += 1;
+  let released = false;
+  return {
+    get store() { return feed.store; },
+    track(cwd) { feed.track(cwd); },
+    untrack(cwd) { feed.untrack(cwd); },
+    refresh(cwd) { feed.refresh(cwd); },
+    dispose() {
+      if (released) return;
+      released = true;
+      registry.refs -= 1;
+      if (registry.refs > 0) return;
+      registry.refs = 0;
+      const owned = registry.feed;
+      registry.feed = null;
+      try {
+        owned?.dispose();
+      } finally {
+        try {
+          if (typeof window !== 'undefined' && window[SHARED_FEED_KEY] === registry) delete window[SHARED_FEED_KEY];
+        } catch { /* a closed page needs no cleanup */ }
+      }
+    },
+  };
+}
+
 /** Create one snapshot store with SSE + polling. */
-export function createGitFeed() {
+function createGitFeedInstance() {
   const hydrated = readSnapshotCache();
   const store = createStore({ byCwd: hydrated.byCwd, tracked: {}, aliases: hydrated.aliases });
   const serialized = new Map();
@@ -464,6 +555,7 @@ export function createGitFeed() {
 
   return {
     store,
+    get disposed() { return disposed; },
     track(cwd) {
       if (!cwd) return;
       const count = store.get().tracked[cwd] || 0;
